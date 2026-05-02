@@ -4,6 +4,7 @@
 #include <fstream>
 #include <chrono>
 #include <Eigen/Dense>
+#include <mpi.h>
 
 class Matrix
 {
@@ -47,28 +48,23 @@ public:
             std::cout << std::endl;
         }
     }
+
+    double *raw() { return data_.data(); }
+    const double *raw() const { return data_.data(); }
 };
 
-Matrix multiply_matrix(const Matrix &A, const Matrix &B)
+void multiply_local(const std::vector<double> &local_A,
+                    const std::vector<double> &B,
+                    std::vector<double> &local_C,
+                    int rows, int N)
 {
-    size_t N = A.get_size();
-    if (N == 0 || A.get_size() != B.get_size())
-    {
-        throw std::invalid_argument("Ошибка: Матрицы должны быть одного размера!");
-    }
-
-    Matrix C(N);
-    for (int i = 0; i < N; ++i)
-    {
-        for (int j = 0; j < N; ++j)
+    for (int i = 0; i < rows; ++i)
+        for (int k = 0; k < N; ++k)
         {
-            for (size_t k = 0; k < N; ++k)
-            {
-                C(i, j) += A(i, k) * B(k, j);
-            }
+            double a_ik = local_A[i * N + k];
+            for (int j = 0; j < N; ++j)
+                local_C[i * N + j] += a_ik * B[k * N + j];
         }
-    }
-    return C;
 }
 
 Matrix read_matrix_from_stream(std::ifstream &file)
@@ -148,38 +144,94 @@ bool verify_result(const Matrix &my_matrix, const Eigen::MatrixXd &eigen_matrix)
     }
 }
 
-int main()
+int main(int argc, char *argv[])
 {
-    std::ifstream file("matrix.txt");
-    if (!file.is_open())
+    MPI_Init(&argc, &argv);
+
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    int N = 0;
+
+    Matrix A(1), B(1), C(1);
+
+    if (rank == 0)
     {
-        throw std::runtime_error("Не удалось открыть файл");
+        std::ifstream file("matrix.txt");
+        if (!file.is_open())
+            throw std::runtime_error("Не удалось открыть файл");
+
+        A = read_matrix_from_stream(file);
+        B = read_matrix_from_stream(file);
+        N = (int)A.get_size();
     }
 
-    Matrix A = read_matrix_from_stream(file);
-    Matrix B = read_matrix_from_stream(file);
+    MPI_Bcast(&N, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
-    // Матрицы для проверки
-    Eigen::MatrixXd M = create_eigen_matrix(A);
-    Eigen::MatrixXd K = create_eigen_matrix(B);
-    Eigen::MatrixXd F = M * K;
+    int rows_per_proc = N / size;
+
+    std::vector<double> local_A(rows_per_proc * N, 0.0);
+    std::vector<double> flat_B(N * N, 0.0);
+    std::vector<double> local_C(rows_per_proc * N, 0.0);
+
+    std::vector<double> flat_A;
+    if (rank == 0)
+    {
+        flat_A.resize(N * N);
+        flat_B.resize(N * N);
+
+        for (int i = 0; i < N; ++i)
+            for (int j = 0; j < N; ++j)
+            {
+                flat_A[i * N + j] = A(i, j);
+                flat_B[i * N + j] = B(i, j);
+            }
+    }
+
+    MPI_Scatter(flat_A.data(), rows_per_proc * N, MPI_DOUBLE,
+                local_A.data(), rows_per_proc * N, MPI_DOUBLE,
+                0, MPI_COMM_WORLD);
+
+    MPI_Bcast(flat_B.data(), N * N, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
     auto start = std::chrono::steady_clock::now();
-    Matrix C = multiply_matrix(A, B);
-    if (verify_result(C, F))
-    {
-        C.print();
-        std::cout << "Проверки выполнены успешно!" << "\n";
-    }
-    else
-    {
-        std::cout << "Не удалось пройти проверку на умножение!" << "\n";
-    }
+
+    multiply_local(local_A, flat_B, local_C, rows_per_proc, N);
 
     auto end = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 
-    std::cout << "Time: " << duration.count() << " mcs" << std::endl;
+    std::vector<double> flat_C(N * N, 0.0);
+    MPI_Gather(local_C.data(), rows_per_proc * N, MPI_DOUBLE,
+               flat_C.data(), rows_per_proc * N, MPI_DOUBLE,
+               0, MPI_COMM_WORLD);
 
-    write_matrix_to_file("result.txt", C, duration.count());
+    if (rank == 0)
+    {
+
+        C = Matrix(N);
+        for (int i = 0; i < N; ++i)
+            for (int j = 0; j < N; ++j)
+                C(i, j) = flat_C[i * N + j];
+
+        // Проверка через Eigen
+        Eigen::MatrixXd M = create_eigen_matrix(A);
+        Eigen::MatrixXd K = create_eigen_matrix(B);
+        Eigen::MatrixXd F = M * K;
+
+        if (verify_result(C, F))
+            std::cout << "Проверки выполнены успешно!\n";
+        else
+            std::cout << "Не удалось пройти проверку на умножение!\n";
+
+        std::cout << "Процессов: " << size << std::endl;
+        std::cout << "Time: " << duration.count() << " mcs\n";
+
+        write_matrix_to_file("result.txt", C, duration.count());
+    }
+
+    MPI_Finalize();
+
+    return 0;
 }
