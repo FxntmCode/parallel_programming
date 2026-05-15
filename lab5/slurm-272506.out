@@ -1,0 +1,12 @@
+Matrix size = 200
+Execution time(microseconds): 0.0142075
+Matrix size = 400
+Execution time(microseconds): 0.114349
+Matrix size = 800
+Execution time(microseconds): 0.766414
+Matrix size = 1200
+Execution time(microseconds): 2.79877
+Matrix size = 1600
+Execution time(microseconds): 7.13834
+Matrix size = 2000
+Execution time(microseconds): 13.2097
